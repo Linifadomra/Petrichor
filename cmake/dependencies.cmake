@@ -42,7 +42,7 @@ set(LUA_INCLUDE_DIR
 # Luau has no lauxlib.h, and a bug in sol2 includes it whenever it is found on the host system
 # An empty shim is used to fix this
 set(_sol2_luau_shim_dir ${CMAKE_BINARY_DIR}/sol2_luau_shim)
-file(WRITE ${_sol2_luau_shim_dir}/lauxlib.h "#pragma once\n")
+file(CONFIGURE OUTPUT ${_sol2_luau_shim_dir}/lauxlib.h CONTENT "#pragma once\n")
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/vendor/sol2)
 
