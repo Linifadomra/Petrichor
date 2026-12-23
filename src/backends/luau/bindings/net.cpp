@@ -47,6 +47,23 @@
   static void sock_close(sock_t s) { ::close(s); }
 #endif
 
+static sock_t sock_open(int family, int type, int protocol) {
+    sock_t fd = ::socket(family, type, protocol);
+#ifdef SO_NOSIGPIPE
+    if (fd != INVALID) {
+        int on = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+    }
+#endif
+    return fd;
+}
+
+#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+  static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+  static constexpr int SEND_FLAGS = 0;
+#endif
+
 static timeval seconds_to_timeval(double seconds) {
     const auto sec = static_cast<decltype(timeval::tv_sec)>(seconds);
     const double frac = seconds - static_cast<double>(sec);
@@ -120,7 +137,7 @@ void unregister_inflight(const std::string& mod_id, int step_ref) {
 
 void cancel_and_unblock(const std::shared_ptr<NetCancelState>& cs) {
     cs->cancelled.store(true);
-    sock_t fd = cs->fd.load();
+    sock_t fd = cs->fd.exchange(INVALID);
     if (fd != INVALID) {
 #ifdef _WIN32
         shutdown(fd, SD_BOTH);
@@ -159,7 +176,7 @@ int l_net_udp_open(lua_State* L) {
     const char* family_str = luaL_optstring(L, 1, "inet");
     int family = family_from_string(family_str);
 
-    sock_t fd = ::socket(family, SOCK_DGRAM, IPPROTO_UDP);
+    sock_t fd = sock_open(family, SOCK_DGRAM, IPPROTO_UDP);
     if (fd == INVALID) { lua_pushnil(L); lua_pushstring(L, "socket() failed"); return 2; }
 
     if (family == AF_INET6) {
@@ -211,7 +228,7 @@ int l_net_udp_send(lua_State* L) {
         return 1;
     }
 
-    int n = (int)::sendto(s->fd, data, (int)len, 0, match->ai_addr, (int)match->ai_addrlen);
+    int n = (int)::sendto(s->fd, data, (int)len, SEND_FLAGS, match->ai_addr, (int)match->ai_addrlen);
     freeaddrinfo(res);
 
     if (n < 0) {
@@ -359,7 +376,7 @@ int l_net_udp_send_data(lua_State* L) {
     size_t      len  = 0;
     const char* data = luaL_checklstring(L, 2, &len);
 
-    int n = (int)::send(s->fd, data, (int)len, 0);
+    int n = (int)::send(s->fd, data, (int)len, SEND_FLAGS);
     if (n < 0) {
 #ifdef _WIN32
         lua_pushfstring(L, "send() failed: %d", WSAGetLastError());
@@ -433,7 +450,7 @@ int l_net_connect(lua_State* L) {
         for (addrinfo* p = res; p && !connected; p = p->ai_next, remaining--) {
             double per_attempt = time_left / remaining;
 
-            sock_t fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+            sock_t fd = sock_open(p->ai_family, p->ai_socktype, p->ai_protocol);
             if (fd == INVALID) continue;
 
             if (cs->cancelled.load()) { sock_close(fd); cancelled = true; break; }
@@ -467,6 +484,7 @@ int l_net_connect(lua_State* L) {
 
                     if (cs->cancelled.load()) { sock_close(fd); cancelled = true; break; }
                     if (sel == 0) {
+                        cs->fd.store(INVALID);
                         sock_close(fd);
                         timed_out = true;
                         continue;
@@ -489,6 +507,7 @@ int l_net_connect(lua_State* L) {
                 connected = true;
                 good_fd   = fd;
             } else {
+                cs->fd.store(INVALID);
                 sock_close(fd);
             }
         }
@@ -559,7 +578,7 @@ int l_net_send(lua_State* L) {
     SockUd*     s    = check_sock(L, 1);
     size_t      len  = 0;
     const char* data = luaL_checklstring(L, 2, &len);
-    ::send(s->fd, data, (int)len, 0);
+    ::send(s->fd, data, (int)len, SEND_FLAGS);
     return 0;
 }
 
