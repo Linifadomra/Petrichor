@@ -179,6 +179,14 @@ void petrichor_tick(IPetrichorHost& host, float delta);
 void petrichor_stop(IPetrichorHost& host);
 
 /**
+ * @brief Loads a discovered package by its identifier.
+ *
+ * @param id Unique package identifier.
+ * @return true if the package was loaded (or is already loaded), false on error.
+ */
+bool petrichor_load_mod(const char* id);
+
+/**
  * @brief Unloads a package by its identifier.
  *
  * @param id Unique package identifier.
@@ -191,8 +199,19 @@ void petrichor_unload_mod(const char* id);
  * Unloads the package if necessary and loads the latest version from disk.
  *
  * @param id Unique package identifier.
+ * @return true if the package reloaded cleanly, false on error.
  */
-void petrichor_reload_mod(const char* id);
+bool petrichor_reload_mod(const char* id);
+
+/**
+ * @brief Returns the last error recorded on the calling thread.
+ *
+ * The returned pointer remains valid until the next Petrichor API call on the
+ * calling thread.
+ *
+ * @return Null-terminated error string, or an empty string if the last operation succeeded.
+ */
+const char* petrichor_get_last_error();
 
 /**
  * @brief Retrieves packages that have changed on disk.

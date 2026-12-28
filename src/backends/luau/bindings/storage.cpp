@@ -25,11 +25,8 @@ struct StorageCtx {
     std::string store_root;
 };
 
-bool isWithin(const fs::path& base, const fs::path& resolved) {
-    const std::string b = base.string();
-    const std::string r = resolved.string();
-    if (r.size() < b.size() || r.compare(0, b.size(), b) != 0) return false;
-    return r.size() == b.size() || r[b.size()] == fs::path::preferred_separator;
+bool resolveRelative(const fs::path& base, const char* rel, fs::path& out, bool allowSelf = false) {
+    return petrichor::plat::resolve_within(base, rel ? std::string_view(rel) : std::string_view(), allowSelf, out);
 }
 
 StorageCtx* get_ctx(lua_State* L) {
@@ -40,10 +37,9 @@ int l_read_file(lua_State* L) {
     const char* name = luaL_optstring(L, 1, "store.json");
     auto* ctx = get_ctx(L);
 
-    const fs::path base = (fs::path(ctx->store_root) / ctx->mod_id).lexically_normal();
-    const fs::path resolved = (fs::path(ctx->store_root) / ctx->mod_id / name).lexically_normal();
-
-    if (!isWithin(base, resolved)) {
+    const fs::path base = (petrichor::plat::utf8_to_path(ctx->store_root) / petrichor::plat::utf8_to_path(ctx->mod_id)).lexically_normal();
+    fs::path resolved;
+    if (!resolveRelative(base, name, resolved)) {
         lua_pushnil(L); return 1;
     }
 
@@ -61,10 +57,9 @@ int l_write_file(lua_State* L) {
     const char* data = luaL_checklstring(L, 2, &len);
     auto* ctx = get_ctx(L);
 
-    const fs::path base = (fs::path(ctx->store_root) / ctx->mod_id).lexically_normal();
-    const fs::path resolved = (fs::path(ctx->store_root) / ctx->mod_id / name).lexically_normal();
-
-    if (!isWithin(base, resolved)) {
+    const fs::path base = (petrichor::plat::utf8_to_path(ctx->store_root) / petrichor::plat::utf8_to_path(ctx->mod_id)).lexically_normal();
+    fs::path resolved;
+    if (!resolveRelative(base, name, resolved)) {
         lua_pushboolean(L, 0); return 1;
     }
 
@@ -80,14 +75,13 @@ int l_file_path(lua_State* L) {
     const char* name = luaL_checkstring(L, 1);
     auto* ctx = get_ctx(L);
 
-    const fs::path base = (fs::path(ctx->store_root) / ctx->mod_id).lexically_normal();
-    const fs::path resolved = (fs::path(ctx->store_root) / ctx->mod_id / name).lexically_normal();
-
-    if (!isWithin(base, resolved)) {
+    const fs::path base = (petrichor::plat::utf8_to_path(ctx->store_root) / petrichor::plat::utf8_to_path(ctx->mod_id)).lexically_normal();
+    fs::path resolved;
+    if (!resolveRelative(base, name, resolved)) {
         lua_pushnil(L); return 1;
     }
 
-    const std::string s = resolved.string();
+    const std::string s = petrichor::plat::path_to_utf8(resolved);
     lua_pushlstring(L, s.c_str(), s.size());
     return 1;
 }
@@ -96,9 +90,9 @@ int l_read_asset(lua_State* L) {
     const char* rel = luaL_checkstring(L, 1);
     auto* ctx = get_ctx(L);
 
-    const fs::path base = (fs::path(ctx->mod_dir) / "assets").lexically_normal();
-    const fs::path resolved = (fs::path(ctx->mod_dir) / "assets" / rel).lexically_normal();
-    if (!isWithin(base, resolved)) {
+    const fs::path base = (petrichor::plat::utf8_to_path(ctx->mod_dir) / "assets").lexically_normal();
+    fs::path resolved;
+    if (!resolveRelative(base, rel, resolved)) {
         lua_pushnil(L); return 1;
     }
 
@@ -114,13 +108,13 @@ int l_asset_path(lua_State* L) {
     const char* rel = luaL_checkstring(L, 1);
     auto* ctx = get_ctx(L);
 
-    const fs::path base = (fs::path(ctx->mod_dir) / "assets").lexically_normal();
-    const fs::path resolved = (fs::path(ctx->mod_dir) / "assets" / rel).lexically_normal();
-    if (!isWithin(base, resolved)) {
+    const fs::path base = (petrichor::plat::utf8_to_path(ctx->mod_dir) / "assets").lexically_normal();
+    fs::path resolved;
+    if (!resolveRelative(base, rel, resolved)) {
         lua_pushnil(L); return 1;
     }
 
-    const std::string s = resolved.string();
+    const std::string s = petrichor::plat::path_to_utf8(resolved);
     lua_pushlstring(L, s.c_str(), s.size());
     return 1;
 }
@@ -129,16 +123,16 @@ int l_list_assets(lua_State* L) {
     const char* rel = luaL_optstring(L, 1, "");
     auto* ctx = get_ctx(L);
 
-    const fs::path base = (fs::path(ctx->mod_dir) / "assets").lexically_normal();
+    const fs::path base = (petrichor::plat::utf8_to_path(ctx->mod_dir) / "assets").lexically_normal();
     fs::path dir = base;
     if (rel && rel[0] != '\0') {
-        dir = (base / rel).lexically_normal();
+        if (!resolveRelative(base, rel, dir, true)) {
+            lua_newtable(L);
+            return 1;
+        }
     }
 
     lua_newtable(L);
-    if (!isWithin(base, dir)) {
-        return 1;
-    }
     int index = 1;
     std::error_code ec;
     if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
@@ -148,7 +142,8 @@ int l_list_assets(lua_State* L) {
         if (ec || !entry.is_regular_file()) {
             continue;
         }
-        lua_pushstring(L, entry.path().filename().string().c_str());
+        const std::string name = petrichor::plat::path_to_utf8(entry.path().filename());
+        lua_pushlstring(L, name.c_str(), name.size());
         lua_rawseti(L, -2, index++);
     }
     return 1;
