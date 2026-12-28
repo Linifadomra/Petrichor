@@ -17,12 +17,12 @@
 
 namespace fs = std::filesystem;
 
-static std::string stemOf(const char* archivePath) {
-    return fs::path(archivePath).stem().string();
+static fs::path stemOf(const char* archivePath) {
+    return petrichor::plat::utf8_to_path(archivePath ? archivePath : "").stem();
 }
 
 static bool isMetadataOrHidden(const fs::path& path) {
-    const std::string name = path.filename().string();
+    const std::string name = petrichor::plat::path_to_utf8(path.filename());
     if (name.empty()) return false;
     if (name[0] == '.') return true;
     if (name == "__MACOSX") return true; // macOS zip archives
@@ -32,7 +32,7 @@ static bool isMetadataOrHidden(const fs::path& path) {
 static std::string unwrapSingleDir(const fs::path& dir) {
     std::error_code ec;
     fs::directory_iterator it(dir, ec);
-    if (ec) return dir.string();
+    if (ec) return petrichor::plat::path_to_utf8(dir);
 
     fs::directory_iterator end;
     fs::path singleDir;
@@ -47,22 +47,25 @@ static std::string unwrapSingleDir(const fs::path& dir) {
     }
 
     if (count == 1 && fs::is_directory(singleDir, ec) && !ec) {
-        return singleDir.string();
+        return petrichor::plat::path_to_utf8(singleDir);
     }
-    return dir.string();
+    return petrichor::plat::path_to_utf8(dir);
 }
 
 static constexpr mz_uint   kMaxEntries       = 4096;
 static constexpr mz_uint64 kMaxExtractedBytes = 512ull * 1024 * 1024; // 512 MB
 
 std::string archive_extract(const char* archivePath, const char* tempRoot) {
-    fs::path destDir = fs::path(tempRoot) / stemOf(archivePath);
+    if (!archivePath || !archivePath[0] || !tempRoot || !tempRoot[0]) {
+        return {};
+    }
+    fs::path destDir = petrichor::plat::utf8_to_path(tempRoot) / stemOf(archivePath);
     std::error_code ec;
     fs::create_directories(destDir, ec);
     if (ec) {
         petrichor::plog(PetrichorLogLevel::Error, "mod",
                         "archive: could not create temp dir '%s': %s",
-                        destDir.string().c_str(), ec.message().c_str());
+                        petrichor::plat::path_to_utf8(destDir).c_str(), ec.message().c_str());
         return {};
     }
 
@@ -92,21 +95,23 @@ std::string archive_extract(const char* archivePath, const char* tempRoot) {
             continue;
         }
 
-        fs::path rel(stat.m_filename);
-        if (rel.is_absolute() || rel.string().find("..") != std::string::npos) {
+        fs::path rel = petrichor::plat::utf8_to_path(stat.m_filename);
+        if (rel.is_absolute() || rel.has_root_name() || rel.has_root_directory() ||
+            std::string_view(stat.m_filename).find("..") != std::string_view::npos) {
             petrichor::plog(PetrichorLogLevel::Warn, "mod",
                             "archive: skipping suspicious path '%s'", stat.m_filename);
             continue;
         }
 
         fs::path outPath = destDir / rel;
+        const std::string outUtf8 = petrichor::plat::path_to_utf8(outPath);
 
         if (mz_zip_reader_is_file_a_directory(&zip, i)) {
             fs::create_directories(outPath, ec);
             if (ec) {
                 petrichor::plog(PetrichorLogLevel::Error, "mod",
                                 "archive: could not create dir '%s': %s",
-                                outPath.string().c_str(), ec.message().c_str());
+                                outUtf8.c_str(), ec.message().c_str());
                 ok = false;
                 break;
             }
@@ -117,7 +122,7 @@ std::string archive_extract(const char* archivePath, const char* tempRoot) {
         if (ec) {
             petrichor::plog(PetrichorLogLevel::Error, "mod",
                             "archive: could not create parent for '%s': %s",
-                            outPath.string().c_str(), ec.message().c_str());
+                            outUtf8.c_str(), ec.message().c_str());
             ok = false;
             break;
         }
@@ -130,7 +135,7 @@ std::string archive_extract(const char* archivePath, const char* tempRoot) {
             break;
         }
 
-        if (!mz_zip_reader_extract_to_file(&zip, i, outPath.string().c_str(), 0)) {
+        if (!mz_zip_reader_extract_to_file(&zip, i, outUtf8.c_str(), 0)) {
             petrichor::plog(PetrichorLogLevel::Error, "mod",
                             "archive: failed to extract '%s' from '%s'",
                             stat.m_filename, archivePath);

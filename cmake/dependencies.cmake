@@ -6,6 +6,18 @@ set(LUAU_WERROR OFF CACHE BOOL "" FORCE)
 set(LUAU_EXTERN_C ON CACHE BOOL "" FORCE)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/vendor/luau)
 
+foreach(_petrichor_luau_prop COMPILE_DEFINITIONS INTERFACE_COMPILE_DEFINITIONS)
+    get_target_property(_petrichor_luau_defs Luau.VM ${_petrichor_luau_prop})
+    if(_petrichor_luau_defs)
+        list(FILTER _petrichor_luau_defs EXCLUDE REGEX "^LUA_USE_LONGJMP=")
+        set_property(TARGET Luau.VM PROPERTY ${_petrichor_luau_prop} "${_petrichor_luau_defs}")
+    endif()
+endforeach()
+target_compile_definitions(Luau.VM PUBLIC LUA_USE_LONGJMP=0)
+if(MSVC)
+    target_compile_options(Luau.VM PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/EHc->)
+endif()
+
 ## == miniz (vendored) == ##
 add_library(miniz STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/miniz/miniz.c
@@ -46,5 +58,9 @@ file(CONFIGURE OUTPUT ${_sol2_luau_shim_dir}/lauxlib.h CONTENT "#pragma once\n")
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/vendor/sol2)
 
-target_compile_definitions(sol_luau INTERFACE SOL_LUAU=1 SOL_NO_LUA_HPP=1)
+target_compile_definitions(sol_luau INTERFACE
+    SOL_LUAU=1
+    SOL_NO_LUA_HPP=1
+    SOL_EXCEPTIONS_SAFE_PROPAGATION=1
+)
 target_include_directories(sol_luau BEFORE INTERFACE ${_sol2_luau_shim_dir})

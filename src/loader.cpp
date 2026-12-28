@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <json.hpp>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "petrichor/petrichor_version.hpp"
@@ -28,6 +29,7 @@ petrichor::SemVer petrichor::g_host_version = petrichor::SemVer(0,0,0,false);
 namespace {
 
 std::vector<IBackend*> s_backends;
+std::mutex s_manifests_mutex;
 std::vector<PetrichorManifest> s_manifests;
 static const petrichor::SemVer PETRICHOR_VERSION = petrichor::SemVer(PETRICHOR_VERSION_STRING);
 
@@ -46,7 +48,7 @@ void store_game_version(IPetrichorHost& host) {
 }
 
 bool isHiddenEntryName(const std::filesystem::path& path) {
-    const std::string name = path.filename().string();
+    const std::string name = petrichor::plat::path_to_utf8(path.filename());
     return !name.empty() && name[0] == '.';
 }
 
@@ -68,11 +70,11 @@ bool isValidModId(const char* id) {
 }
 
 bool readManifest(const char* dir, PetrichorManifest& m) {
-    const std::string base = dir;
-    std::string path = base + "/mod.json";
+    const std::filesystem::path base = petrichor::plat::utf8_to_path(dir ? dir : "");
+    std::filesystem::path path = base / "mod.json";
     std::ifstream f(path, std::ios::binary);
     if (!f) {
-        path = base + "/manifest.json";
+        path = base / "manifest.json";
         f.open(path, std::ios::binary);
     }
     if (!f) return false;
@@ -134,7 +136,7 @@ void remove_temps(IPetrichorHost& host) {
         return;
     }
 
-    const std::filesystem::path root(tmpRoot);
+    const std::filesystem::path root = petrichor::plat::utf8_to_path(tmpRoot);
     if (!root.is_absolute()) {
         petrichor::plog(PetrichorLogLevel::Warn, "mod", "temp_dir() returned non-absolute path '%s', skipping cleanup", tmpRoot);
         return;
@@ -144,7 +146,7 @@ void remove_temps(IPetrichorHost& host) {
     std::error_code ec;
     std::filesystem::remove_all(petrichorTemp, ec);
     if (ec) petrichor::plog(PetrichorLogLevel::Warn, "mod", "failed to clean temp dir '%s': %s",
-                            petrichorTemp.string().c_str(), ec.message().c_str());
+                            petrichor::plat::path_to_utf8(petrichorTemp).c_str(), ec.message().c_str());
 }
 
 std::string lower(std::string text) {
@@ -171,16 +173,21 @@ bool resolveEntry(IPetrichorHost& host, const std::filesystem::directory_entry& 
                    std::string& outDir, PetrichorManifest& outManifest) {
     namespace fs = std::filesystem;
     if (isHiddenEntryName(entry.path())) return false;
-    std::string dir = entry.path().string();
+    std::string dir = petrichor::plat::path_to_utf8(entry.path());
 
     auto matchesFormat = [&exts](const std::string& extension) {
         std::string e = lower(extension);
         return std::find(exts.begin(), exts.end(), e) != exts.end();
     };
 
-    if (!exts.empty() && matchesFormat(entry.path().extension().string())) {
+    if (!exts.empty() && matchesFormat(petrichor::plat::path_to_utf8(entry.path().extension()))) {
         const char* tmpRoot = host.temp_dir();
-        std::string extractedDir = archive_extract(dir.c_str(), (fs::path(tmpRoot) / "petrichor").string().c_str());
+        if (!tmpRoot || !tmpRoot[0]) {
+            petrichor::plog(PetrichorLogLevel::Error, "mod", "archive: host temp_dir() is empty, refusing to extract '%s'", dir.c_str());
+            return false;
+        }
+        const std::filesystem::path extractRoot = petrichor::plat::utf8_to_path(tmpRoot) / "petrichor";
+        std::string extractedDir = archive_extract(dir.c_str(), petrichor::plat::path_to_utf8(extractRoot).c_str());
         if (extractedDir.empty()) {
             petrichor::plog(PetrichorLogLevel::Error, "mod", "failed to extract '%s'", dir.c_str());
             return false;
@@ -261,8 +268,9 @@ void loader_run(IPetrichorHost& host, std::vector<std::string> formats) {
 
     const char* modsDir = host.mods_dir();
     namespace fs = std::filesystem;
+    const fs::path modsPath = modsDir ? petrichor::plat::utf8_to_path(modsDir) : fs::path();
     std::error_code ec;
-    if (!modsDir || !fs::exists(modsDir, ec) || !fs::is_directory(modsDir, ec)) {
+    if (!modsDir || !fs::exists(modsPath, ec) || !fs::is_directory(modsPath, ec)) {
         petrichor::plog(PetrichorLogLevel::Warn, "mod", "no mods directory");
         return;
     }
@@ -276,25 +284,43 @@ void loader_run(IPetrichorHost& host, std::vector<std::string> formats) {
         extsDisplay += exts[i];
     }
 
-    int count = 0;
-    for (const auto& entry : fs::directory_iterator(modsDir, ec)) {
+    std::vector<PetrichorManifest> loaded;
+    for (const auto& entry : fs::directory_iterator(modsPath, ec)) {
         if (ec) break;
         PetrichorManifest m;
         if (discoverEntry(host, entry, exts, extsDisplay, m)) {
-            s_manifests.push_back(m);
-            count++;
+            loaded.push_back(std::move(m));
         }
     }
+    const int count = static_cast<int>(loaded.size());
+    {
+        std::lock_guard<std::mutex> lock(s_manifests_mutex);
+        for (auto& m : loaded) s_manifests.push_back(std::move(m));
+    }
     petrichor::plog(PetrichorLogLevel::Info, "mod", "%d mod(s) loaded", count);
+}
+
+bool findManifest(const char* id, PetrichorManifest& out) {
+    std::lock_guard<std::mutex> lock(s_manifests_mutex);
+    for (const auto& m : s_manifests) {
+        if (std::strcmp(m.id, id) == 0) {
+            out = m;
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
 
 void petrichor_register_backend(IBackend* b) {
-    if (b) s_backends.push_back(b);
+    if (!b) return;
+    if (std::find(s_backends.begin(), s_backends.end(), b) == s_backends.end())
+        s_backends.push_back(b);
 }
 
 void petrichor_run(IPetrichorHost& host, std::vector<std::string> formats) {
+    petrichor::clear_last_error();
     petrichor::g_host = &host;
     petrichor::luau_backend_register();
     store_game_version(host);
@@ -303,23 +329,101 @@ void petrichor_run(IPetrichorHost& host, std::vector<std::string> formats) {
 
 void petrichor_stop(IPetrichorHost& host) {
     for (auto* b : s_backends) b->shutdown();
-    s_manifests.clear();
+    {
+        std::lock_guard<std::mutex> lock(s_manifests_mutex);
+        s_manifests.clear();
+    }
+    petrichor::clear_last_error();
     remove_temps(host);
+    petrichor::g_host = nullptr;
 }
 
 void petrichor_tick(IPetrichorHost& host, float delta) {
+    (void)host;
     for (auto* b : s_backends) b->tick(delta);
 }
 
-void petrichor_reload_mod(const char* id) {
-    for (auto* b : s_backends) b->reload(id);
+bool petrichor_load_mod(const char* id) {
+    petrichor::clear_last_error();
+    if (!id || !id[0]) {
+        petrichor::set_last_error("invalid mod id");
+        return false;
+    }
+
+    PetrichorManifest manifest;
+    if (!findManifest(id, manifest)) {
+        petrichor::set_last_error(std::string("mod '") + id + "' not found");
+        petrichor::plog(PetrichorLogLevel::Error, "mod", "%s: mod not found", id);
+        return false;
+    }
+
+    IBackend* b = backendFor(manifest.type);
+    if (!b) {
+        petrichor::set_last_error(std::string(manifest.id) + ": no backend for type '" + manifest.type + "'");
+        petrichor::plog(PetrichorLogLevel::Error, "mod", "%s: no backend for type '%s'", manifest.id, manifest.type);
+        return false;
+    }
+
+    if (manifest.dir.empty()) {
+        petrichor::set_last_error(std::string(manifest.id) + ": mod directory is unknown");
+        petrichor::plog(PetrichorLogLevel::Error, "mod", "%s: mod directory is unknown", manifest.id);
+        return false;
+    }
+
+    if (!b->load(manifest.dir.c_str(), manifest)) {
+        if (petrichor::last_error().empty())
+            petrichor::set_last_error(std::string("failed to load mod '") + manifest.id + "'");
+        return false;
+    }
+
+    return true;
+}
+
+bool petrichor_reload_mod(const char* id) {
+    petrichor::clear_last_error();
+    if (!id || !id[0]) {
+        petrichor::set_last_error("invalid mod id");
+        return false;
+    }
+
+    PetrichorManifest manifest;
+    if (findManifest(id, manifest)) {
+        IBackend* b = backendFor(manifest.type);
+        if (!b) {
+            petrichor::set_last_error(std::string(manifest.id) + ": no backend for type '" + manifest.type + "'");
+            petrichor::plog(PetrichorLogLevel::Error, "mod", "%s: no backend for type '%s'", manifest.id, manifest.type);
+            return false;
+        }
+        if (!b->reload(id)) {
+            if (petrichor::last_error().empty())
+                petrichor::set_last_error(std::string("failed to reload mod '") + manifest.id + "'");
+            return false;
+        }
+        return true;
+    }
+
+    for (auto* b : s_backends) {
+        if (b->reload(id)) {
+            petrichor::clear_last_error();
+            return true;
+        }
+    }
+    if (petrichor::last_error().empty())
+        petrichor::set_last_error(std::string("mod '") + id + "' not found");
+    return false;
+}
+
+const char* petrichor_get_last_error() {
+    return petrichor::last_error().c_str();
 }
 
 void petrichor_unload_mod(const char* id) {
+    if (!id || !id[0]) return;
     for (auto* b : s_backends) b->unload(id);
 }
 
 std::vector<PetrichorManifest> petrichor_get_mods() {
+    std::lock_guard<std::mutex> lock(s_manifests_mutex);
     return s_manifests;
 }
 
@@ -330,8 +434,9 @@ std::vector<std::string> petrichor_poll_changes() {
 void petrichor_rescan_dir(IPetrichorHost& host, std::vector<std::string> formats) {
     const char* modsDir = host.mods_dir();
     namespace fs = std::filesystem;
+    const fs::path modsPath = modsDir ? petrichor::plat::utf8_to_path(modsDir) : fs::path();
     std::error_code ec;
-    if (!modsDir || !fs::exists(modsDir, ec) || !fs::is_directory(modsDir, ec)) {
+    if (!modsDir || !fs::exists(modsPath, ec) || !fs::is_directory(modsPath, ec)) {
         petrichor::plog(PetrichorLogLevel::Warn, "mod", "no mods directory");
         return;
     }
@@ -343,23 +448,29 @@ void petrichor_rescan_dir(IPetrichorHost& host, std::vector<std::string> formats
         extsDisplay += exts[i];
     }
 
+    std::vector<PetrichorManifest> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(s_manifests_mutex);
+        snapshot = s_manifests;
+    }
+
     std::vector<std::string> presentIds;
     std::vector<std::filesystem::directory_entry> newEntries;
-    for (const auto& entry : fs::directory_iterator(modsDir, ec)) {
+    for (const auto& entry : fs::directory_iterator(modsPath, ec)) {
         if (ec) break;
         std::string dir;
         PetrichorManifest m;
         if (!resolveEntry(host, entry, exts, extsDisplay, dir, m)) continue;
         presentIds.push_back(m.id);
-        bool alreadyKnown = std::any_of(s_manifests.begin(), s_manifests.end(),
+        bool alreadyKnown = std::any_of(snapshot.begin(), snapshot.end(),
             [&](const PetrichorManifest& existing) { return std::strcmp(existing.id, m.id) == 0; });
         if (!alreadyKnown) newEntries.push_back(entry);
     }
 
     int removed = 0;
     std::vector<PetrichorManifest> next;
-    next.reserve(s_manifests.size());
-    for (const auto& old : s_manifests) {
+    next.reserve(snapshot.size());
+    for (const auto& old : snapshot) {
         bool stillPresent = std::any_of(presentIds.begin(), presentIds.end(),
             [&](const std::string& id) { return id == old.id; });
         if (stillPresent) {
@@ -380,7 +491,10 @@ void petrichor_rescan_dir(IPetrichorHost& host, std::vector<std::string> formats
         }
     }
 
-    s_manifests = std::move(next);
+    {
+        std::lock_guard<std::mutex> lock(s_manifests_mutex);
+        s_manifests = std::move(next);
+    }
     if (removed || added)
         petrichor::plog(PetrichorLogLevel::Info, "mod", "rescan: %d added, %d removed", added, removed);
 }

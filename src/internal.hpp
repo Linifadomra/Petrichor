@@ -10,7 +10,9 @@
 #include "lua.h"
 #include "petrichor/petrichor.h"
 #include "petrichor/backend.h"
+#include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -45,6 +47,10 @@ extern IPetrichorHost* g_host;
 
 void plog(PetrichorLogLevel level, const char* tag, const char* fmt, ...);
 
+void set_last_error(std::string_view msg);
+void clear_last_error();
+const std::string& last_error();
+
 namespace plat {
     void*       dynOpen(const char* path);
     void*       dynSym(void* handle, const char* name);
@@ -53,6 +59,12 @@ namespace plat {
     const std::string& exeDir();
     std::string wide_to_utf8(const std::wstring& w);
     std::basic_string<fxr_char> to_fxr(const std::string& s);
+    std::filesystem::path utf8_to_path(std::string_view s);
+    std::string path_to_utf8(const std::filesystem::path& p);
+    bool resolve_within(const std::filesystem::path& base,
+                        std::string_view rel_utf8,
+                        bool allow_self,
+                        std::filesystem::path& out);
 }
 
 using ModuleFactory = int(*)(lua_State*);
