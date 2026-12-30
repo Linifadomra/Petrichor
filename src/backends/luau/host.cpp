@@ -35,6 +35,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdint>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <algorithm>
@@ -74,6 +75,21 @@ static std::vector<LuauModInstance> s_mods;
 
 using ModuleFactory = int(*)(lua_State*);
 std::unordered_map<std::string, ModuleFactory> s_module_registry;
+
+constexpr std::align_val_t kLuauAlignment{16};
+
+static void* allocateAligned(void*, void* block, size_t oldSize, size_t newSize) {
+    void* resized = nullptr;
+    if (newSize != 0) {
+        resized = ::operator new(newSize, kLuauAlignment, std::nothrow);
+        if (!resized) return nullptr;
+    }
+    if (block) {
+        if (resized) std::memcpy(resized, block, std::min(oldSize, newSize));
+        ::operator delete(block, kLuauAlignment);
+    }
+    return resized;
+}
 
 static int l_load(lua_State* L) {
     size_t srcLen = 0;
@@ -380,7 +396,7 @@ bool luau_load_module(lua_State* L, const char* name, const unsigned char* src, 
 bool luau_boot(IPetrichorHost& host) {
     s_host = &host;
 
-    s_L = luaL_newstate();
+    s_L = lua_newstate(allocateAligned, nullptr);
     if (!s_L) return false;
 
     luaL_openlibs(s_L);
