@@ -63,6 +63,8 @@ struct PetrichorManifest {
     /** List of incompatible package IDs. */
     std::vector<std::string> conflicts;
 
+    std::vector<std::string> dependencies;
+
     /** Absolute path to the package's root directory. */
     std::string dir;
 };

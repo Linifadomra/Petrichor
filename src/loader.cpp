@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <json.hpp>
 #include <string>
@@ -118,6 +119,9 @@ bool readManifest(const char* dir, PetrichorManifest& m) {
     if (doc.contains("conflicts") && doc["conflicts"].is_array())
         for (const auto& c : doc["conflicts"])
             if (c.is_string()) m.conflicts.push_back(c.get<std::string>());    
+    if (doc.contains("dependencies") && doc["dependencies"].is_array())
+        for (const auto& d : doc["dependencies"])
+            if (d.is_string()) m.dependencies.push_back(d.get<std::string>());
     return m.id[0] != '\0';
 }
 
@@ -198,9 +202,14 @@ bool resolveEntry(IPetrichorHost& host, const std::filesystem::directory_entry& 
     return true;
 }
 
-bool discoverEntry(IPetrichorHost& host, const std::filesystem::directory_entry& entry,
-                    const std::vector<std::string>& exts, const std::string& extsDisplay,
-                    PetrichorManifest& outManifest) {
+struct PreparedEntry {
+    std::string dir;
+    PetrichorManifest manifest;
+};
+
+bool prepareEntry(IPetrichorHost& host, const std::filesystem::directory_entry& entry,
+                  const std::vector<std::string>& exts, const std::string& extsDisplay,
+                  PreparedEntry& out) {
     std::string dir;
     PetrichorManifest m;
     if (!resolveEntry(host, entry, exts, extsDisplay, dir, m)) return false;
@@ -244,15 +253,51 @@ bool discoverEntry(IPetrichorHost& host, const std::filesystem::directory_entry&
         }
     }
 
-    IBackend* b = backendFor(m.type);
-    if (!b) {
+    if (!backendFor(m.type)) {
         petrichor::plog(PetrichorLogLevel::Error, "mod", "%s: no backend for type '%s'", m.id, m.type);
         return false;
     }
-    if (!b->load(dir.c_str(), m)) return false;
-    m.dir = dir;
+    out.dir = dir;
+    out.manifest = m;
+    return true;
+}
+
+bool loadPrepared(PreparedEntry& prepared, PetrichorManifest& outManifest) {
+    PetrichorManifest& m = prepared.manifest;
+    if (!backendFor(m.type)->load(prepared.dir.c_str(), m)) return false;
+    m.dir = prepared.dir;
     outManifest = m;
     return true;
+}
+
+std::vector<PreparedEntry> orderByDependencies(std::vector<PreparedEntry> entries) {
+    std::sort(entries.begin(), entries.end(), [](const PreparedEntry& a, const PreparedEntry& b) {
+        return std::strcmp(a.manifest.id, b.manifest.id) < 0;
+    });
+    std::vector<PreparedEntry> ordered;
+    ordered.reserve(entries.size());
+    std::vector<int> state(entries.size(), 0);
+    auto indexOf = [&](const std::string& id) {
+        for (size_t i = 0; i < entries.size(); ++i)
+            if (id == entries[i].manifest.id) return static_cast<int>(i);
+        return -1;
+    };
+    std::function<void(size_t)> visit = [&](size_t index) {
+        if (state[index] == 2) return;
+        if (state[index] == 1) {
+            petrichor::plog(PetrichorLogLevel::Warn, "mod", "%s is part of a dependency cycle", entries[index].manifest.id);
+            return;
+        }
+        state[index] = 1;
+        for (const std::string& dependency : entries[index].manifest.dependencies) {
+            const int dependencyIndex = indexOf(dependency);
+            if (dependencyIndex >= 0) visit(static_cast<size_t>(dependencyIndex));
+        }
+        state[index] = 2;
+        ordered.push_back(entries[index]);
+    };
+    for (size_t i = 0; i < entries.size(); ++i) visit(i);
+    return ordered;
 }
 
 void loader_run(IPetrichorHost& host, std::vector<std::string> formats) {
@@ -276,11 +321,17 @@ void loader_run(IPetrichorHost& host, std::vector<std::string> formats) {
         extsDisplay += exts[i];
     }
 
-    int count = 0;
+    std::vector<PreparedEntry> prepared;
     for (const auto& entry : fs::directory_iterator(modsDir, ec)) {
         if (ec) break;
+        PreparedEntry next;
+        if (prepareEntry(host, entry, exts, extsDisplay, next)) prepared.push_back(std::move(next));
+    }
+
+    int count = 0;
+    for (auto& next : orderByDependencies(std::move(prepared))) {
         PetrichorManifest m;
-        if (discoverEntry(host, entry, exts, extsDisplay, m)) {
+        if (loadPrepared(next, m)) {
             s_manifests.push_back(m);
             count++;
         }
@@ -371,10 +422,16 @@ void petrichor_rescan_dir(IPetrichorHost& host, std::vector<std::string> formats
         }
     }
 
-    int added = 0;
+    std::vector<PreparedEntry> prepared;
     for (const auto& entry : newEntries) {
+        PreparedEntry entryToLoad;
+        if (prepareEntry(host, entry, exts, extsDisplay, entryToLoad)) prepared.push_back(std::move(entryToLoad));
+    }
+
+    int added = 0;
+    for (auto& entryToLoad : orderByDependencies(std::move(prepared))) {
         PetrichorManifest m;
-        if (discoverEntry(host, entry, exts, extsDisplay, m)) {
+        if (loadPrepared(entryToLoad, m)) {
             next.push_back(m);
             added++;
         }

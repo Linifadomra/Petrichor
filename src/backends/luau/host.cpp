@@ -25,6 +25,7 @@
 #include "backends/luau/bindings/net.hpp"
 #include "backends/luau/bindings/storage.hpp"
 
+#include <map>
 #include <filesystem>
 #include <lua.h>
 #include <lualib.h>
@@ -260,6 +261,7 @@ static void run_prelude(lua_State* L, const char* name, const unsigned char* src
 }
 
 std::vector<std::string> s_mod_dirs;
+std::map<std::string, std::string> s_file_module_dirs;
 
 int l_require(lua_State* L) {
     const char* name = luaL_checkstring(L, 1);
@@ -343,7 +345,10 @@ int l_require(lua_State* L) {
         for (const auto& dir : s_mod_dirs) {
             std::string path = dir + "/" + rel;
             f = fopen(path.c_str(), "rb");
-            if (f) break;
+            if (f) {
+                s_file_module_dirs[name] = dir;
+                break;
+            }
         }
         if (!f) luaL_error(L, "module '%s' not found", name);
 
@@ -573,6 +578,23 @@ bool luau_loadMod(const char* dir, const PetrichorManifest& m, const char* store
     return true;
 }
 
+static void forgetFileModules(const std::string& dir) {
+    lua_getfield(s_L, LUA_REGISTRYINDEX, "_petrichor_modcache");
+    const bool hasCache = lua_istable(s_L, -1);
+    for (auto entry = s_file_module_dirs.begin(); entry != s_file_module_dirs.end();) {
+        if (entry->second != dir) {
+            ++entry;
+            continue;
+        }
+        if (hasCache) {
+            lua_pushnil(s_L);
+            lua_setfield(s_L, -2, entry->first.c_str());
+        }
+        entry = s_file_module_dirs.erase(entry);
+    }
+    lua_pop(s_L, 1);
+}
+
 bool luau_unloadMod(const char* id) {
     if (!s_L) return false;
     auto it = std::find_if(s_mods.begin(), s_mods.end(),
@@ -592,6 +614,7 @@ bool luau_unloadMod(const char* id) {
         call_mod_method(L, instance, "shutdown", it->dir.c_str(), it->id.c_str());
     });
 
+    forgetFileModules(it->dir);
     lua_unref(s_L, it->ref);
     lua_unref(s_L, it->thread_ref);
     s_mods.erase(it);
@@ -728,6 +751,7 @@ void luau_stop() {
     s_L     = nullptr;
     s_host  = nullptr;
     s_mod_dirs.clear();
+    s_file_module_dirs.clear();
 }
 
 std::vector<std::string> luau_poll_changes() {
